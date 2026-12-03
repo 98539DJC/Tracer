@@ -55,6 +55,12 @@ _ckpt_cfg_path = os.path.join(lora_model_path, 'config.json')
 if os.path.exists(_ckpt_cfg_path):
     _ckpt_cfg = json.load(open(_ckpt_cfg_path, encoding='utf-8'))
     config.mm_projector_type = _ckpt_cfg.get('mm_projector_type', 'route_mamba')
+    if config.mm_projector_type == 'tracer_nte_center_dual':
+        config.nte_region_threshold = _ckpt_cfg.get('nte_region_threshold', 0.5)
+        config.nte_cosine_temperature = _ckpt_cfg.get('nte_cosine_temperature', 0.3)
+        config.nte_fusion_mix = _ckpt_cfg.get('nte_fusion_mix', 1.0)
+        config.nte_fusion_learnable = _ckpt_cfg.get('nte_fusion_learnable', False)
+        config.nte_spatial_only = _ckpt_cfg.get('nte_spatial_only', False)
     # 方案 v2：tracer_vim_cross 的 fusion/scan/align 开关必须与训练一致，
     # 否则默认 st_fusion_mode='off' 会静默退化成 B0。
     for _k in ('st_fusion_mode', 'st_scan_mode', 'st_align_mode',
@@ -86,13 +92,34 @@ non_lora_trainables = torch.load(
 non_lora_trainables = {(k[11:] if k.startswith('base_model.') else k): v for k, v in non_lora_trainables.items()}
 if any(k.startswith('model.model.') for k in non_lora_trainables):
     non_lora_trainables = {(k[6:] if k.startswith('model.') else k): v for k, v in non_lora_trainables.items()}
-model.load_state_dict(non_lora_trainables, strict=False)
+load_result = model.load_state_dict(non_lora_trainables, strict=False)
+if config.mm_projector_type in ('tracer_nte_center_time', 'tracer_nte_center_dual'):
+    missing = [key for key in load_result.missing_keys if '.mm_projector.' in key]
+    if missing:
+        raise RuntimeError(f'Checkpoint has missing projector tensors: {missing}')
 
 print('Loading LoRA weights...')
 model = PeftModel.from_pretrained(model, lora_model_path)
 print('Merging LoRA weights...')
 model = model.merge_and_unload()
 print('Model loaded.')
+
+path_lengths = None
+if os.environ.get('EVAL_SPATIAL_PATH_STATS') == '1':
+    if not getattr(config, 'nte_spatial_only', False):
+        raise ValueError('Path statistics require the spatial-only connector')
+    region_reader = model.get_model().mm_projector.fuse
+    prepare_region = region_reader.prepare_region
+    path_lengths = torch.zeros(region_reader.side ** 2 + 1, dtype=torch.long, device='cuda')
+
+    def collect_path_lengths(*args, **kwargs):
+        region = prepare_region(*args, **kwargs)
+        _, _, key_mask, active = region
+        lengths = key_mask.sum(dim=-1).reshape(-1).masked_fill(~active.reshape(-1), 0)
+        path_lengths.add_(torch.bincount(lengths, minlength=path_lengths.numel()))
+        return region
+
+    region_reader.prepare_region = collect_path_lengths
 
 if USE_FEATURE_CACHE:
     from videollama2.mm_utils import load_video_features
@@ -176,4 +203,8 @@ for line in chunk_lines:
 os.makedirs(os.path.dirname(output_path), exist_ok=True)
 with open(output_path, 'w', encoding='utf-8') as f:
     json.dump(output_list, f, indent=4, ensure_ascii=False)
+if path_lengths is not None:
+    stats_path = os.path.join(RESULT_ROOT, 'logs', f'spatial_path_lengths_chunk{chunk_idx}.json')
+    with open(stats_path, 'w', encoding='utf-8') as f:
+        json.dump({'videos': len(output_list), 'counts': path_lengths.tolist()}, f)
 print(f"chunk{chunk_idx} done, {len(output_list)} items -> {output_path}")

@@ -53,11 +53,11 @@ echo "   gpus     : $EVAL_GPUS   shards: $N_CHUNKS   split: $EVAL_SPLIT   infer:
 echo "   output   : $EVAL_OUT_DIR" | tee -a "$MAIN"
 echo "==============================================================================" | tee -a "$MAIN"
 
-CKPT_DIR="$EVAL_OUT_DIR/checkpoints/${RUN_NAME}/checkpoint-${CKPT}"
+CKPT_DIR=${EVAL_MODEL_DIR:-"$EVAL_OUT_DIR/checkpoints/${RUN_NAME}/checkpoint-${CKPT}"}
 # 训练训满 max_steps 后最终模型可能保存在 run 根目录，不生成 checkpoint-${CKPT}/ 子目录；
 # 此时回退到 run 根目录（含 non_lora_trainables.bin + adapter_model.* + config.json）。
 RUN_DIR="$EVAL_OUT_DIR/checkpoints/${RUN_NAME}"
-if [ ! -d "$CKPT_DIR" ] && [ -f "$RUN_DIR/non_lora_trainables.bin" ]; then
+if [ -z "${EVAL_MODEL_DIR:-}" ] && [ ! -d "$CKPT_DIR" ] && [ -f "$RUN_DIR/non_lora_trainables.bin" ]; then
   echo "no checkpoint-${CKPT}/ dir -> using run root ${RUN_DIR} (final model)" | tee -a "$MAIN"
   CKPT_DIR="$RUN_DIR"
 fi
@@ -73,13 +73,17 @@ if [ "$INFER" != "0" ]; then
   # ---- sharded inference, one shard per GPU -------------------------------
   echo "--- inference ---" | tee -a "$MAIN"
   i=0
+  shard_pids=()
   for gpu in $(echo "$EVAL_GPUS" | tr ',' ' '); do
     CUDA_VISIBLE_DEVICES=$gpu EVAL_FOLDER=$RUN_NAME EVAL_CKPT=$CKPT EVAL_MODEL_DIR=$CKPT_DIR \
         $PY -u gen_chunk.py $i $N_CHUNKS > "$LOG_DIR/gen_${RUN_NAME}-${CKPT}_chunk${i}.log" 2>&1 &
+    shard_pids+=("$!")
     i=$(( i + 1 ))
   done
   FAIL=0
-  wait || FAIL=1
+  for pid in "${shard_pids[@]}"; do
+    wait "$pid" || FAIL=1
+  done
   for k in $(seq 0 $(( N_CHUNKS - 1 ))); do
     n=$(grep -ac '^\[chunk' "$LOG_DIR/gen_${RUN_NAME}-${CKPT}_chunk${k}.log" 2>/dev/null)
     printf '    chunk %-2s captions: %s\n' "$k" "$n" | tee -a "$MAIN"

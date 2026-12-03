@@ -118,6 +118,10 @@ def build_vision_projector(config, delay_load=False, **kwargs):
         return SpatialConv(config)
     elif projector_type == "spatial_pool":
         return SpatialPool(config)
+    elif projector_type in ("tracer_nte_center_time", "tracer_nte_center_dual"):
+        from .nte_trajectory import NTETrajectoryConnector
+
+        return NTETrajectoryConnector(config, spatial=projector_type == "tracer_nte_center_dual")
     elif projector_type == "tracer" or projector_type == "route_mamba":
         return TracerMambaConnector(config)
     elif projector_type == "vim_spatial":

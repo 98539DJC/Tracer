@@ -111,6 +111,14 @@ class ModelArguments:
     freeze_backbone: bool = field(default=False, metadata={"help": "Whether to freeze the LLM backbone."})
     # Connector Arguments
     mm_projector_type: Optional[str] = field(default='linear')
+    nte_region_threshold: float = field(default=0.5)
+    nte_cosine_temperature: float = field(default=0.3)
+    nte_spatial_only: bool = field(
+        default=False, metadata={"help": "Read spatial paths using a spatial query and feed only that readout to STC."}
+    )
+    nte_fusion_mix: float = field(
+        default=0.05, metadata={"help": "Initial spatial attention weight in trajectory residual fusion."}
+    )
     # Loss Arguments
     use_wordweight_loss: bool = field(
         default=True,
@@ -172,6 +180,9 @@ class DataArguments:
 class TrainingArguments(transformers.TrainingArguments):
     optim: str = field(default="adamw_torch")
     mm_projector_lr: Optional[float] = None
+    nte_fusion_lr: Optional[float] = field(
+        default=None, metadata={"help": "Learning rate for the peak-trajectory cross-attention and path positions."}
+    )
     # Tracer auxiliary-loss weights, applied to the scaled objectives
     # (see AUX_LOSS_SCALE in videollama2_trainer.py)
     gamma_1: float = field(default=0.1, metadata={"help": "weight of L_cor (semantic consistency)"})
@@ -767,7 +778,33 @@ def train(attn_implementation=None):
 
     # ---- 两阶段实验：自定义 trainable scope + 初始权重加载 --------------------
     _scope = getattr(training_args, 'trainable_scope', 'default')
-    if _scope == 'spatial':
+    projector_type = model_args.mm_projector_type
+    is_trajectory_time = projector_type == 'tracer_nte_center_time'
+    is_trajectory_dual = projector_type == 'tracer_nte_center_dual'
+    is_trajectory = is_trajectory_time or is_trajectory_dual
+    is_trajectory_stage1 = _scope == 'nte_trajectory_s1'
+    if training_args.nte_fusion_lr is not None and not is_trajectory_dual:
+        raise ValueError("--nte_fusion_lr requires a dual trajectory projector")
+    if is_trajectory != (_scope in ('nte_trajectory', 'nte_trajectory_s1')):
+        raise ValueError("Trajectory projectors use nte_trajectory or nte_trajectory_s1")
+    if is_trajectory_stage1 and not is_trajectory_time:
+        raise ValueError("nte_trajectory_s1 requires a time-only trajectory projector")
+    if is_trajectory:
+        if not training_args.lora_enable or not model_args.pretrain_mm_mlp_adapter:
+            raise ValueError("Trajectory training requires a projector initialization and LoRA")
+        if not is_trajectory_stage1 and not training_args.lora_init_path:
+            raise ValueError("Frozen trajectory training requires a LoRA initialization")
+        if model_args.tune_mm_mlp_adapter:
+            raise ValueError("Trajectory training updates STC and LoRA together")
+        projector = model.get_model().mm_projector
+        projector.freeze_tracker()
+        if is_trajectory_stage1:
+            projector.nte.requires_grad_(True)
+            projector.pre_norm.requires_grad_(True)
+            rank0_print('[SCOPE] nte_trajectory_s1: trainable Pre-Norm, NTE/ATD, STC and LoRA')
+        else:
+            rank0_print("[SCOPE] nte_trajectory: frozen NTE/ATD and pre-norm; trainable STC, optional fusion and LoRA")
+    elif _scope == 'spatial':
         # Stage1：冻结一切（LLM 主干、LoRA、时间投影器 NTE/BCM/P_T、共享 pre_norm），
         # 仅训练空间分支（sp_norm + Vim + P_S）。梯度仍能穿过冻结的 LLM/LoRA 回传到空间 token
         # （这里只用 requires_grad=False，绝不 no_grad 包住 LLM 前向）。
@@ -835,6 +872,8 @@ def train(attn_implementation=None):
             if _target in _model_params:
                 _model_params[_target].data.copy_(_v.to(_model_params[_target].dtype))
                 _n_loaded += 1
+        if is_trajectory and (_n_loaded == 0 or _n_loaded != len(_adapter_sd)):
+            raise RuntimeError(f'Incomplete LoRA init; loaded {_n_loaded}/{len(_adapter_sd)}')
         rank0_print(f'[INIT] loaded {_n_loaded}/{len(_adapter_sd)} LoRA tensors from {_lp}')
 
     # 加载空间分支 init（Stage1 训好的 sp_norm/Vim/P_S），覆盖 hook 复制的初值。
@@ -922,7 +961,7 @@ def train(attn_implementation=None):
     if training_args.lora_enable:
         # 分离保存LoRA参数和基础模型参数
         state_dict = get_peft_state_maybe_zero_3(model.named_parameters(), training_args.lora_bias)
-        if getattr(training_args, 'trainable_scope', 'default') in ('spatial', 'fusion', 'lora', 'st'):
+        if getattr(training_args, 'trainable_scope', 'default') in ('spatial', 'fusion', 'lora', 'st', 'nte_trajectory', 'nte_trajectory_s1'):
             # spatial/fusion/lora 三档都冻结了部分或全部 mm_projector，
             # require_grad_only 会丢掉冻结的 temporal/spatial 分支 → 评测无法重建。
             non_lora_state_dict = get_mm_projector_state_maybe_zero_3(model.named_parameters())

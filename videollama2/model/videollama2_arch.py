@@ -73,6 +73,14 @@ class Videollama2MetaModel:
 
         self.config.use_mm_proj = True
         self.config.mm_projector_type = getattr(model_args, 'mm_projector_type', 'linear')
+        self.config.nte_spatial_only = getattr(model_args, 'nte_spatial_only', False)
+        if self.config.nte_spatial_only and self.config.mm_projector_type != 'tracer_nte_center_dual':
+            raise ValueError("Spatial-only captioning requires tracer_nte_center_dual")
+        if self.config.mm_projector_type == 'tracer_nte_center_dual':
+            self.config.nte_region_threshold = model_args.nte_region_threshold
+            self.config.nte_cosine_temperature = model_args.nte_cosine_temperature
+            self.config.nte_fusion_mix = 1.0 if self.config.nte_spatial_only else model_args.nte_fusion_mix
+            self.config.nte_fusion_learnable = not self.config.nte_spatial_only
         # ---- 方案 v2（Tracer + Vim Cross-Mamba + RFM）架构字段 ----
         # 必须在 build_vision_projector 之前写入 config，且随后会随 checkpoint 保存。
         for _k in ('st_fusion_mode', 'st_scan_mode', 'st_align_mode',
@@ -131,6 +139,15 @@ class Videollama2MetaModel:
             # set strict=False to avoid missing key error regarding bert.embeddings.position_ids
             _proj_sd = get_w(mm_projector_weights, 'mm_projector')
             _load_ret = self.mm_projector.load_state_dict(_proj_sd, strict=False)
+            if self.config.mm_projector_type in ('tracer_nte_center_time', 'tracer_nte_center_dual'):
+                is_dual = self.config.mm_projector_type == 'tracer_nte_center_dual'
+                allowed_missing = ('fuse.',) if is_dual else ('pre_norm.', 'nte.')
+                missing = [key for key in _load_ret.missing_keys if not key.startswith(allowed_missing)]
+                if missing or (is_dual and _load_ret.unexpected_keys):
+                    raise RuntimeError(
+                        f'Trajectory initialization mismatch. Missing: {missing}. '
+                        f'Unexpected: {_load_ret.unexpected_keys}'
+                    )
             if int(os.environ.get('LOCAL_RANK', 0)) == 0:
                 _own = sorted({k.split('.')[0] for k in self.mm_projector.state_dict()})
                 _from_ckpt = sorted({k.split('.')[0] for k in _proj_sd})

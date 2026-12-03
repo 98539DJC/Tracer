@@ -338,6 +338,30 @@ class VideoLLaMA2Trainer(Trainer):
                     },
                 ]
 
+            fusion_lr = getattr(self.args, "nte_fusion_lr", None)
+            if fusion_lr is not None:
+                fusion = {
+                    name: parameter for name, parameter in opt_model.named_parameters()
+                    if ".mm_projector.fuse." in name and parameter.requires_grad
+                }
+                if not fusion:
+                    raise ValueError("--nte_fusion_lr requires a trainable trajectory readout")
+                fusion_ids = {id(parameter) for parameter in fusion.values()}
+                for group in optimizer_grouped_parameters:
+                    group["params"] = [p for p in group["params"] if id(p) not in fusion_ids]
+                for decay in (True, False):
+                    optimizer_grouped_parameters.append({
+                        "params": [p for name, p in fusion.items() if (name in decay_parameters) == decay],
+                        "weight_decay": self.args.weight_decay if decay else 0.0,
+                        "lr": fusion_lr,
+                    })
+
+            if self.is_deepspeed_enabled:
+                # Keep DeepSpeed's groups aligned with the scheduler's base rates.
+                optimizer_grouped_parameters = [
+                    group for group in optimizer_grouped_parameters if group["params"]
+                ]
+
             for _i, _g in enumerate(optimizer_grouped_parameters):
                 print(f'[CREATE_OPTIM] group {_i}: n={len(_g["params"])}', flush=True)
 
@@ -385,7 +409,7 @@ class VideoLLaMA2Trainer(Trainer):
                 output_dir = os.path.join(run_dir, checkpoint_folder)
 
                 state_dict = get_peft_state_maybe_zero_3(self.model.named_parameters(), self.args.lora_bias)
-                if getattr(self.args, 'trainable_scope', 'default') in ('spatial', 'fusion', 'lora', 'st'):
+                if getattr(self.args, 'trainable_scope', 'default') in ('spatial', 'fusion', 'lora', 'st', 'nte_trajectory', 'nte_trajectory_s1'):
                     # lora 档（Stage2）冻结了整个 mm_projector；若走 require_grad_only，
                     # 中间 checkpoint 的 non_lora_trainables.bin 会为空 → 评中间 ckpt 时
                     # 时间/空间分支退化为随机初始化。必须整包保存（与 train.py 末次保存一致）。
